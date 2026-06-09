@@ -139,6 +139,10 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
     
     reach_counts = {t: {'R32': 0, 'R16': 0, 'QF': 0, 'SF': 0, 'Final': 0, 'Runner-up': 0, 'Winner': 0} for t in all_teams}
     
+    # Trackers for the optimal bracket picks
+    group_positions = {t: {1: 0, 2: 0, 3: 0, 4: 0} for t in all_teams}
+    third_advances = {t: 0 for t in all_teams}
+    
     precalc_group_probs = []
     for m in group_matches:
         ph, pd, pa = get_match_probabilities(m['home'], m['away'], m['venue'], elo_dict, True)
@@ -180,6 +184,12 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
         for g in standings:
             standings[g].sort(key=lambda x: (pts[x], gd[x], gf[x]), reverse=True)
             
+            # Log the exact finishing positions
+            group_positions[standings[g][0]][1] += 1
+            group_positions[standings[g][1]][2] += 1
+            group_positions[standings[g][2]][3] += 1
+            group_positions[standings[g][3]][4] += 1
+            
         # 3. Third-place Logic
         thirds = [standings[g][2] for g in 'ABCDEFGHIJKL']
         thirds.sort(key=lambda x: (pts[x], gd[x], gf[x]), reverse=True)
@@ -194,6 +204,8 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
             reach_counts[standings[g][1]]['R32'] += 1
         for t in top_8_thirds:
             reach_counts[t]['R32'] += 1
+            # Log third place advancement
+            third_advances[t] += 1
             
         # 4. Simulate Knockouts
         match_results = {}
@@ -244,7 +256,7 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
                 reach_counts[loser]['Runner-up'] += 1
 
     progress_bar.empty()
-    return reach_counts
+    return reach_counts, group_positions, third_advances
 
 # ==========================================
 # UI & Main Flow
@@ -288,33 +300,31 @@ if os.path.exists(file_path):
     # Fetch base ratings
     elo_data = get_elo_ratings()
 
-    # --- NEW: Editable Elo Table ---
+    # Editable Elo Table
     st.subheader("📊 Starting Elo Ratings")
     st.info("Ratings are pulled live from eloratings.net. You can manually edit the 'Elo' column below to test different scenarios before running the simulation.")
     
-    # Prepare a dataframe of the teams involved
     team_list = sorted(list(team_groups.keys()))
     elo_list = [{"Team": t, "Group": team_groups[t], "Elo": int(elo_data.get(t, 1500))} for t in team_list]
     df_elos = pd.DataFrame(elo_list)
     
-    # Render the interactive data editor
     edited_df_elos = st.data_editor(
         df_elos, 
-        disabled=["Team", "Group"], # Prevent users from accidentally changing team names or groups
+        disabled=["Team", "Group"], 
         hide_index=True, 
         use_container_width=True
     )
     
-    # Convert the edited dataframe back into a dictionary for the simulation
     active_elo_dict = dict(zip(edited_df_elos["Team"], edited_df_elos["Elo"]))
     st.divider()
 
-    # --- Run Simulation Trigger ---
+    # Run Simulation Trigger
     if st.sidebar.button("Run Monte Carlo", type="primary"):
         with st.spinner(f"Simulating {n_sims:,} tournaments..."):
             
-            # Pass the ACTIVE (edited) dictionary into the Monte Carlo function
-            raw_results = run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_groups, active_elo_dict)
+            raw_results, group_positions, third_advances = run_monte_carlo(
+                n_sims, group_matches, knockout_matches, third_lookup, team_groups, active_elo_dict
+            )
             
             # Format Output Probability Matrix
             prob_data = []
@@ -322,7 +332,7 @@ if os.path.exists(file_path):
                 prob_data.append({
                     "Team": team,
                     "Group": team_groups.get(team, "?"),
-                    "Elo": active_elo_dict.get(team, 1500), # Include the active Elo in the final table
+                    "Elo": active_elo_dict.get(team, 1500),
                     "R32": counts['R32'] / n_sims,
                     "R16": counts['R16'] / n_sims,
                     "QF": counts['QF'] / n_sims,
@@ -336,12 +346,59 @@ if os.path.exists(file_path):
             df_probs = df_probs.sort_values(by="Winner", ascending=False).reset_index(drop=True)
             
             st.subheader("🏆 Tournament Advancement Probabilities")
-            # Format percentages and ensure Elo shows cleanly
             st.dataframe(df_probs.style.format({
                 "Elo": "{:.0f}",
                 "R32": "{:.1%}", "R16": "{:.1%}", "QF": "{:.1%}", 
                 "SF": "{:.1%}", "Final": "{:.1%}", "Runner-up": "{:.1%}", "Winner": "{:.1%}"
             }), use_container_width=True, height=600)
+            
+            # ==========================================
+            # Optimal Bracket Picks Section
+            # ==========================================
+            st.divider()
+            st.header("📋 Optimal Bracket Picks")
+            st.markdown("Maximising expected points for the office pool requires assigning ranks based on aggregated simulation weights. The groups below are sorted mathematically by their expected finishing position.")
+            
+            # Stage 1: Group Picks
+            st.subheader("Stage 1: Group Stage (1st - 4th)")
+            optimal_groups = []
+            for g in sorted(list(set(team_groups.values()))):
+                g_teams = [t for t, grp in team_groups.items() if grp == g]
+                # Sort teams using expected position weights (1st=4, 2nd=3, 3rd=2, 4th=1)
+                g_teams.sort(key=lambda x: (
+                    group_positions[x][1]*4 + group_positions[x][2]*3 + 
+                    group_positions[x][3]*2 + group_positions[x][4]*1
+                ), reverse=True)
+                
+                optimal_groups.append({
+                    "Group": g, "1st": g_teams[0], "2nd": g_teams[1], 
+                    "3rd": g_teams[2], "4th": g_teams[3]
+                })
+            st.dataframe(pd.DataFrame(optimal_groups), hide_index=True, use_container_width=True)
+            
+            # Stage 2: 3rd Place Teams
+            st.subheader("Stage 2: Advancing 3rd Place Teams")
+            top_thirds = sorted(active_elo_dict.keys(), key=lambda x: third_advances.get(x, 0), reverse=True)[:8]
+            st.info("**The 8 teams most likely to advance from 3rd place:** " + ", ".join(top_thirds))
+            
+            # Stage 3: Knockouts
+            st.subheader("Stage 3: Knockout Rounds (Highest Probability Path)")
+            st.markdown("Fill out your bracket by advancing these teams as deeply as possible.")
+            
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.write("**Round of 16**")
+                for t in df_probs.nlargest(16, 'R16')['Team']: st.write(f"- {t}")
+            with col2:
+                st.write("**Quarter-Finals**")
+                for t in df_probs.nlargest(8, 'QF')['Team']: st.write(f"- {t}")
+            with col3:
+                st.write("**Semi-Finals**")
+                for t in df_probs.nlargest(4, 'SF')['Team']: st.write(f"- {t}")
+            with col4:
+                st.write("**Finalists & Champion**")
+                st.write(f"🏆 **{df_probs.iloc[0]['Team']}**")
+                st.write(f"🥈 {df_probs.iloc[1]['Team']}")
             
 else:
     st.error(f"Could not find fixtures spreadsheet at target path: `{file_path}`. Please verify your folder and file are inside 'data/fixtures.xlsx'.")
