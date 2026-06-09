@@ -24,8 +24,22 @@ CITY_TZ_MAP = {
 }
 
 # ==========================================
-# Core Mathematical Models
+# Core Mathematical Models & Data Ingestion
 # ==========================================
+def load_jack_elos():
+    """Loads custom fallback ratings from the local data folder if available."""
+    jack_file = os.path.join("data", "jack_elos.csv")
+    if os.path.exists(jack_file):
+        try:
+            df = pd.read_csv(jack_file)
+            # Standardise column names to ensure matching
+            df.columns = [c.strip().title() for c in df.columns]
+            if "Team" in df.columns and "Elo" in df.columns:
+                return dict(zip(df["Team"].astype(str).str.strip(), df["Elo"].astype(float)))
+        except Exception as e:
+            st.sidebar.error(f"Error loading jack_elos.csv: {e}")
+    return {}
+
 @st.cache_data(ttl=86400)
 def get_elo_ratings():
     """Fetches Elo ratings using a two-step mapping process to ensure clean data extraction."""
@@ -34,7 +48,6 @@ def get_elo_ratings():
     elo_dict = {}
     
     try:
-        # Cache-busting timestamp to prevent stale data
         ts = int(datetime.now().timestamp() * 1000)
         
         # 1. Download and process the country codes mapping
@@ -61,7 +74,6 @@ def get_elo_ratings():
                 code = parts[2].strip()
                 try:
                     rating = float(parts[3].strip())
-                    # Match the code to our clean country map
                     if code in country_map:
                         country_name = country_map[code]
                         elo_dict[country_name] = rating
@@ -69,7 +81,7 @@ def get_elo_ratings():
                     continue
 
     except Exception as e:
-        st.warning(f"Could not load live Elo ratings: {e}. Utilising fallback data.")
+        st.warning(f"Could not load live Elo ratings: {e}. Utilising custom/standard fallback data.")
         
     return elo_dict
 
@@ -139,7 +151,6 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
     
     reach_counts = {t: {'R32': 0, 'R16': 0, 'QF': 0, 'SF': 0, 'Final': 0, 'Runner-up': 0, 'Winner': 0} for t in all_teams}
     
-    # Trackers for the optimal bracket picks
     group_positions = {t: {1: 0, 2: 0, 3: 0, 4: 0} for t in all_teams}
     third_advances = {t: 0 for t in all_teams}
     
@@ -184,7 +195,6 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
         for g in standings:
             standings[g].sort(key=lambda x: (pts[x], gd[x], gf[x]), reverse=True)
             
-            # Log the exact finishing positions
             group_positions[standings[g][0]][1] += 1
             group_positions[standings[g][1]][2] += 1
             group_positions[standings[g][2]][3] += 1
@@ -204,7 +214,6 @@ def run_monte_carlo(n_sims, group_matches, knockout_matches, third_lookup, team_
             reach_counts[standings[g][1]]['R32'] += 1
         for t in top_8_thirds:
             reach_counts[t]['R32'] += 1
-            # Log third place advancement
             third_advances[t] += 1
             
         # 4. Simulate Knockouts
@@ -297,15 +306,42 @@ if os.path.exists(file_path):
         
     knockout_matches.sort(key=lambda x: int(x['match_no']))
     
-    # Fetch base ratings
-    elo_data = get_elo_ratings()
+    # 1. Load Data Sources
+    jack_elo_data = load_jack_elos()
+    scraped_elo_data = get_elo_ratings()
+    
+    # 2. Sidebar Configuration for Data Strategy
+    st.sidebar.subheader("Data Strategy")
+    if jack_elo_data:
+        data_mode = st.sidebar.radio(
+            "Primary Base Ratings:",
+            ["Live Elo Ratings (eloratings.net)", "Jack ELOs (Local File)"]
+        )
+    else:
+        st.sidebar.info("Pro-Tip: Save a data_editor export as 'jack_elos.csv' inside your data folder to unlock local profile loading.")
+        data_mode = "Live Elo Ratings (eloratings.net)"
 
-    # Editable Elo Table
+    # Editable Elo Table Assembly
     st.subheader("📊 Starting Elo Ratings")
-    st.info("Ratings are pulled live from eloratings.net. You can manually edit the 'Elo' column below to test different scenarios before running the simulation.")
+    st.info("Adjust the 'Elo' values below to test hypothetical updates. If you choose 'Live Elo Ratings', any team missing from the scrape automatically falls back to your local records before using 1500.")
     
     team_list = sorted(list(team_groups.keys()))
-    elo_list = [{"Team": t, "Group": team_groups[t], "Elo": int(elo_data.get(t, 1500))} for t in team_list]
+    elo_list = []
+    
+    for t in team_list:
+        # Resolve initial seeding based on selected strategy and structured fallbacks
+        if data_mode == "Jack ELOs (Local File)":
+            inferred_rating = jack_elo_data.get(t, 1500)
+        else:
+            # Live Scrape Mode with prioritized local fallback before a hard baseline
+            inferred_rating = scraped_elo_data.get(t, jack_elo_data.get(t, 1500))
+            
+        elo_list.append({
+            "Team": t,
+            "Group": team_groups[t],
+            "Elo": int(inferred_rating)
+        })
+        
     df_elos = pd.DataFrame(elo_list)
     
     edited_df_elos = st.data_editor(
@@ -364,7 +400,6 @@ if os.path.exists(file_path):
             optimal_groups = []
             for g in sorted(list(set(team_groups.values()))):
                 g_teams = [t for t, grp in team_groups.items() if grp == g]
-                # Sort teams using expected position weights (1st=4, 2nd=3, 3rd=2, 4th=1)
                 g_teams.sort(key=lambda x: (
                     group_positions[x][1]*4 + group_positions[x][2]*3 + 
                     group_positions[x][3]*2 + group_positions[x][4]*1
